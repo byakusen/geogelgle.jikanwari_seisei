@@ -1729,13 +1729,241 @@
             return false;
         }
 
+        // --- ★共通：1日上限マップ生成（生成・表示・修復で同一ロジックを使う） ---
+        function buildMaxPerDayShared(c) {
+            let maxPerDay = {};
+            allSubjectsList.forEach(s => maxPerDay[s] = 1);
+
+            if (c.grade <= 2) {
+                maxPerDay['国'] = 2;
+                maxPerDay['生'] = 2;
+            } else if (c.grade <= 4) {
+                maxPerDay['国'] = 2;
+                maxPerDay['理'] = 2;
+            } else {
+                maxPerDay['国'] = 1;
+                maxPerDay['理'] = 2;
+            }
+
+            sameDayConfig.forEach(conf => {
+                if (conf.grade === c.grade && maxPerDay[conf.subject] !== undefined) {
+                    if (!['国', '書', '算', '社', '音', '体', '英'].includes(conf.subject)) {
+                        maxPerDay[conf.subject] = Math.max(maxPerDay[conf.subject], 2);
+                    }
+                }
+            });
+            return maxPerDay;
+        }
+
+        // --- ★共通：違反検出（表示と生成エンジンで完全に同一の判定を保証する） ---
+        // 戻り値: { conflictSlots, dailyOverSlots, conflictCells, dailyOverCells, total }
+        function detectViolations(schedule) {
+            let conflictSlots = {}; // { slot: Set(className) }
+            let dailyOverSlots = {}; // { "className_slot": charName }
+
+            // かぶり禁止違反（合同授業は除外）
+            for (let slot = 0; slot < totalSlots; slot++) {
+                let subsAtSlot = [];
+                classesData.forEach(c => {
+                    let sub = schedule[c.name] ? schedule[c.name][slot] : null;
+                    if (sub && sub !== '／') subsAtSlot.push({ className: c.name, grade: c.grade, sub: sub });
+                });
+                for (let i = 0; i < subsAtSlot.length; i++) {
+                    for (let j = i + 1; j < subsAtSlot.length; j++) {
+                        let found = false;
+                        for (let c1 of subsAtSlot[i].sub) {
+                            for (let c2 of subsAtSlot[j].sub) {
+                                for (let group of conflictGroupsConfig) {
+                                    let entries = getNormalizedEntries(group);
+                                    let match1 = entries.find(e => e.subject === c1 && (e.grades || [1,2,3,4,5,6]).includes(subsAtSlot[i].grade));
+                                    let match2 = entries.find(e => e.subject === c2 && (e.grades || [1,2,3,4,5,6]).includes(subsAtSlot[j].grade));
+                                    if (match1 && match2) {
+                                        let isJoint = false;
+                                        if (subsAtSlot[i].grade === subsAtSlot[j].grade) {
+                                            isJoint = jointClassesConfig.some(jc => jc.grade === subsAtSlot[i].grade && (c1 === jc.subject || c2 === jc.subject));
+                                        }
+                                        if (!isJoint) { found = true; break; }
+                                    }
+                                }
+                                if (found) break;
+                            }
+                            if (found) break;
+                        }
+                        if (found) {
+                            if (!conflictSlots[slot]) conflictSlots[slot] = new Set();
+                            conflictSlots[slot].add(subsAtSlot[i].className);
+                            conflictSlots[slot].add(subsAtSlot[j].className);
+                        }
+                    }
+                }
+            }
+
+            // 1日上限違反（正しく隣接配置された連続授業は違反としない）
+            let consecutiveNow = Array.from(document.querySelectorAll('.consecutive-checkbox:checked')).map(cb => cb.value);
+            classesData.forEach(c => {
+                if (!schedule[c.name]) return;
+                let mxPerDay = buildMaxPerDayShared(c);
+                let offset = 0;
+                for (let d = 0; d < daysConfig.length; d++) {
+                    let pCount = daysConfig[d].periods;
+                    let charCounts = {};
+                    let charSlots = {};
+                    for (let p = 0; p < pCount; p++) {
+                        let sub = schedule[c.name][offset + p];
+                        if (!sub || sub === '／') continue;
+                        let seen = new Set();
+                        for (let ch of sub) {
+                            if (seen.has(ch)) continue;
+                            seen.add(ch);
+                            charCounts[ch] = (charCounts[ch] || 0) + 1;
+                            if (!charSlots[ch]) charSlots[ch] = [];
+                            charSlots[ch].push(offset + p);
+                        }
+                    }
+                    for (let ch in charCounts) {
+                        let limit = mxPerDay[ch] || 1;
+                        if (charCounts[ch] > limit) {
+                            if (consecutiveNow.includes(ch) && charCounts[ch] === 2) {
+                                let slots = charSlots[ch];
+                                let isAdjacent = false;
+                                for (let si = 0; si < slots.length - 1; si++) {
+                                    if (slots[si + 1] - slots[si] === 1) {
+                                        let pInDay = slots[si] - offset;
+                                        if (pInDay !== 3) { isAdjacent = true; break; } // 給食またぎ(4→5)は不可
+                                    }
+                                }
+                                if (isAdjacent) continue;
+                            }
+                            for (let slot of charSlots[ch]) {
+                                dailyOverSlots[c.name + '_' + slot] = ch;
+                            }
+                        }
+                    }
+                    offset += pCount;
+                }
+            });
+
+            let conflictCells = 0;
+            for (let s in conflictSlots) conflictCells += conflictSlots[s].size;
+            let dailyOverCells = Object.keys(dailyOverSlots).length;
+            return { conflictSlots, dailyOverSlots, conflictCells, dailyOverCells, total: conflictCells + dailyOverCells };
+        }
+
+        // --- ★修復フェーズ（min-conflicts法） ---
+        // 最初からやり直すのではなく、違反しているセルだけを同クラス内のスワップで直す。
+        // 全体の違反数が確実に減るスワップのみ採用するため、新たな違反は生まれない。
+        function repairSchedule(schedule, maxPasses = 40) {
+            const consecutiveNow = Array.from(document.querySelectorAll('.consecutive-checkbox:checked')).map(cb => cb.value);
+            const allow23 = document.getElementById('allow23pair').checked;
+
+            // 動かせないスロット（固定配置・利用不可コマ）
+            let immovable = {};
+            classesData.forEach(c => {
+                let set = new Set();
+                (unavailableSlotsByGrade[c.grade] || []).forEach(s => set.add(s));
+                let fixed = fixedSlots[c.name] || {};
+                for (let s in fixed) set.add(parseInt(s));
+                immovable[c.name] = set;
+            });
+
+            // s1とs1+1が連続ペアとして許される位置か（同一曜日・給食またぎ不可・2-3はトグル依存）
+            function isValidPairPos(s1) {
+                if (s1 < 0 || s1 + 1 >= totalSlots) return false;
+                if (getDayIndex(s1) !== getDayIndex(s1 + 1)) return false;
+                let p = getPeriodIndex(s1) - 1;
+                if (p === 3) return false;
+                if (p === 1 && !allow23) return false;
+                return true;
+            }
+
+            // 正しく成立している連続授業ペアの一部か（壊さないために保護する）
+            function inValidConsecutivePair(classSchedule, slot) {
+                let sub = classSchedule[slot];
+                if (!sub || sub === '／') return false;
+                for (let cs of consecutiveNow) {
+                    if (!sub.includes(cs)) continue;
+                    for (let other of [slot - 1, slot + 1]) {
+                        if (other < 0 || other >= totalSlots) continue;
+                        let s1 = Math.min(slot, other);
+                        if (!isValidPairPos(s1)) continue;
+                        let oSub = classSchedule[other];
+                        if (oSub && oSub !== '／' && oSub.includes(cs)) return true;
+                    }
+                }
+                return false;
+            }
+
+            let v = detectViolations(schedule);
+
+            for (let pass = 0; pass < maxPasses && v.total > 0; pass++) {
+                let improved = false;
+
+                // 違反セル一覧の構築
+                let cells = [];
+                for (let slot in v.conflictSlots) {
+                    v.conflictSlots[slot].forEach(cName => cells.push({ cName, slot: parseInt(slot) }));
+                }
+                for (let key in v.dailyOverSlots) {
+                    let idx = key.lastIndexOf('_');
+                    cells.push({ cName: key.slice(0, idx), slot: parseInt(key.slice(idx + 1)) });
+                }
+
+                for (let cell of cells) {
+                    let { cName, slot } = cell;
+                    let cSched = schedule[cName];
+                    if (!cSched) continue;
+                    if (immovable[cName] && immovable[cName].has(slot)) continue;
+                    let sub = cSched[slot];
+                    if (sub === null || sub === undefined) continue;
+                    if (inValidConsecutivePair(cSched, slot)) continue; // 成立済みペアは崩さない
+                    let grade = getGradeByName(cName);
+
+                    // スワップ候補（同クラスの他スロット、ランダム順）
+                    let candidates = [];
+                    for (let t = 0; t < totalSlots; t++) {
+                        if (t === slot) continue;
+                        if (immovable[cName].has(t)) continue;
+                        let subT = cSched[t];
+                        if (subT === null || subT === undefined || subT === sub) continue;
+                        candidates.push(t);
+                    }
+                    candidates.sort(() => Math.random() - 0.5);
+
+                    let done = false;
+                    for (let t of candidates) {
+                        let subT = cSched[t];
+                        if (inValidConsecutivePair(cSched, t)) continue;
+                        if (!isSlotValidForSubject(grade, t, sub)) continue;
+                        if (!isSlotValidForSubject(grade, slot, subT)) continue;
+
+                        // 仮スワップ → 全体の違反数が減る場合のみ採用
+                        cSched[slot] = subT;
+                        cSched[t] = sub;
+                        let nv = detectViolations(schedule);
+                        if (nv.total < v.total) {
+                            v = nv;
+                            improved = true;
+                            done = true;
+                            break;
+                        }
+                        cSched[slot] = sub;
+                        cSched[t] = subT;
+                    }
+                    if (done) break; // 違反一覧が変わったのでパスを再構築
+                }
+
+                if (!improved) break; // これ以上直せない
+            }
+            return v;
+        }
+
         // --- ★根本的に書き直したメインエンジン ---
         // 制約充足問題(CSP)アプローチ：
         // 1. 教科を「配置難易度」順にソートし、難しいものから先に配置
         // 2. 各教科の配置候補スロットをスコアリングで最適化
         // 3. 配置失敗時はバックトラッキングで別の配置を試行
         // 4. 全体を複数回試行し、最もスコアの高い結果を採用
-        function generateSchedule() {
+        function generateSchedule(onProgress) {
             // 【フェールセーフ】0.5コマの奇数チェック
             for (let c of classesData) {
                 let halfCount = 0;
@@ -1744,7 +1972,7 @@
                 }
                 if (halfCount % 2 !== 0) {
                     alert(`【生成エラー】\n${c.name}の0.5コマの科目が奇数個（${halfCount}個）設定されています。\nペアが組めないため生成を中止します。週時間数の「合計」を確認してください。`);
-                    return null;
+                    return Promise.resolve(null);
                 }
             }
 
@@ -1778,56 +2006,11 @@
                 // 未配置は最大のペナルティ
                 score -= unplacedCount * 10000;
 
-                // かぶり禁止違反のペナルティ（軽量版）
-                // グループごとに「対象学年のクラスが同じスロットで同じグループ内教科を使っている」かチェック
-                for (let group of conflictGroupsConfig) {
-                    let entries = group.entries || (group.subjects ? group.subjects.map(s => ({subject: s, grades: group.grades || [1,2,3,4,5,6]})) : []);
-                    for (let slot = 0; slot < totalSlots; slot++) {
-                        let matchCount = 0;
-                        for (let cName in schedule) {
-                            let sub = schedule[cName][slot];
-                            if (!sub || sub === '／') continue;
-                            let cGrade = getGradeByName(cName);
-                            if (!cGrade) continue;
-                            for (let e of entries) {
-                                if (sub.includes(e.subject) && (e.grades || [1,2,3,4,5,6]).includes(cGrade)) {
-                                    matchCount++;
-                                    break;
-                                }
-                            }
-                        }
-                        if (matchCount > 1) {
-                            score -= 3000 * (matchCount - 1);
-                        }
-                    }
-                }
-
-                // 1日上限違反のペナルティ
-                classesData.forEach(c => {
-                    let sched = schedule[c.name];
-                    let mxPerDay = buildMaxPerDay(c);
-                    let offset = 0;
-                    for (let d = 0; d < daysConfig.length; d++) {
-                        let charCounts = {};
-                        for (let p = 0; p < daysConfig[d].periods; p++) {
-                            let sub = sched[offset + p];
-                            if (!sub || sub === '／') continue;
-                            let seen = new Set();
-                            for (let ch of sub) {
-                                if (seen.has(ch)) continue;
-                                seen.add(ch);
-                                charCounts[ch] = (charCounts[ch] || 0) + 1;
-                            }
-                        }
-                        for (let ch in charCounts) {
-                            let limit = mxPerDay[ch] || 1;
-                            if (charCounts[ch] > limit) {
-                                score -= 2000 * (charCounts[ch] - limit);
-                            }
-                        }
-                        offset += daysConfig[d].periods;
-                    }
-                });
+                // ★違反検出（表示と完全に同一ロジックの共通関数を使用）
+                let v = detectViolations(schedule);
+                score -= v.conflictCells * 3000;
+                score -= v.dailyOverCells * 2000;
+                let violationCount = v.total;
 
                 // 曜日分散ボーナス：各クラスで同一教科が異なる曜日に分散しているほど高スコア
                 classesData.forEach(c => {
@@ -1899,7 +2082,7 @@
                     }
                 });
 
-                return { score, unplacedCount };
+                return { score, unplacedCount, violationCount };
             }
 
             // 1クラスの教科リスト生成（0.5コマのペアリング含む）
@@ -1952,33 +2135,9 @@
                 return { actualCounts, totalActual };
             }
 
-            // 1日の上限マップ生成
+            // 1日の上限マップ生成（共通関数に委譲：表示・修復と判定を完全一致させる）
             function buildMaxPerDay(c) {
-                let maxPerDay = {};
-                allSubjectsList.forEach(s => maxPerDay[s] = 1); // デフォルト1日1コマ
-
-                if (c.grade <= 2) {
-                    // 1・2年生：国語2、生活2、算数1、音楽1、体育1
-                    maxPerDay['国'] = 2;
-                    maxPerDay['生'] = 2;
-                } else if (c.grade <= 4) {
-                    // 3・4年生：国語2、理科2、社会1、算数1、音楽1、体育1
-                    maxPerDay['国'] = 2;
-                    maxPerDay['理'] = 2;
-                } else {
-                    // 5・6年生：国語1、社会1、算数1、音楽1、体育1、理科2
-                    maxPerDay['国'] = 1;
-                    maxPerDay['理'] = 2;
-                }
-
-                sameDayConfig.forEach(conf => {
-                    if (conf.grade === c.grade && maxPerDay[conf.subject] !== undefined) {
-                        if (!['国', '書', '算', '社', '音', '体', '英'].includes(conf.subject)) {
-                            maxPerDay[conf.subject] = Math.max(maxPerDay[conf.subject], 2);
-                        }
-                    }
-                });
-                return maxPerDay;
+                return buildMaxPerDayShared(c);
             }
 
             // 1日の教科数上限チェック
@@ -2085,12 +2244,34 @@
                 return allocations;
             }
 
-            // メイン試行ループ
-            const maxAttempts = 500;
+            // メイン試行ループ（非同期チャンク実行：UIを固めず、進捗を表示できる）
+            const maxAttempts = 600;
+            const stallLimit = 200; // ベスト更新がこの回数なければ打ち切り
             let bestSchedule = null;
-            let bestEval = { score: -Infinity, unplacedCount: Infinity };
+            let bestEval = { score: -Infinity, unplacedCount: Infinity, violationCount: Infinity };
+            let lastImprovedAttempt = 0;
 
-            for (let attempt = 1; attempt <= maxAttempts; attempt++) {
+            return new Promise(resolve => {
+            let attempt = 0;
+
+            function finish(reason) {
+                // 最終ベストにもう一度だけ全力修復をかける
+                if (bestSchedule && bestEval.unplacedCount === 0 && bestEval.violationCount > 0) {
+                    repairSchedule(bestSchedule, 80);
+                    bestEval = evaluateSchedule(bestSchedule);
+                }
+                if (bestEval.unplacedCount > 0 || bestEval.violationCount > 0) {
+                    console.warn(`[一部条件未達] ${reason}（試行${attempt}回）。未配置: ${bestEval.unplacedCount}、違反セル: ${bestEval.violationCount}`);
+                } else {
+                    console.log(`[成功] ${reason}（試行${attempt}回）。違反ゼロの時間割を生成。スコア: ${bestEval.score}`);
+                }
+                resolve(bestSchedule);
+            }
+
+            function runChunk() {
+            const chunkEnd = Math.min(attempt + 15, maxAttempts);
+            while (attempt < chunkEnd) {
+                attempt++;
                 // 段階的な妥協フラグ（厳格条件でなるべく粘る）
                 let ignoreSameDay = attempt > 150;
                 let allowConflict = attempt > 300;
@@ -2703,144 +2884,52 @@
                     classStates[c.name].availableSlots = availableSlots;
                 });
 
-                // --- フェーズ3：スケジュール評価 ---
+                // --- フェーズ3：スケジュール評価＋修復 ---
                 let evalResult = evaluateSchedule(schedule);
 
-                if (evalResult.unplacedCount < bestEval.unplacedCount ||
-                    (evalResult.unplacedCount === bestEval.unplacedCount && evalResult.score > bestEval.score)) {
+                // ★惜しい結果（未配置ゼロ・違反わずか）は、最初からやり直さず修復フェーズでピンポイント修正
+                if (evalResult.unplacedCount === 0 && evalResult.violationCount > 0 && evalResult.violationCount <= 10) {
+                    repairSchedule(schedule);
+                    evalResult = evaluateSchedule(schedule);
+                }
+
+                // ★ベスト判定：未配置 → 違反数 → スコア の優先順（辞書式比較）
+                let isBetter =
+                    evalResult.unplacedCount < bestEval.unplacedCount ||
+                    (evalResult.unplacedCount === bestEval.unplacedCount && evalResult.violationCount < bestEval.violationCount) ||
+                    (evalResult.unplacedCount === bestEval.unplacedCount && evalResult.violationCount === bestEval.violationCount && evalResult.score > bestEval.score);
+                if (isBetter) {
                     bestEval = evalResult;
                     bestSchedule = schedule;
+                    lastImprovedAttempt = attempt;
                 }
 
-                // 完全配置＆高スコアなら即終了
-                if (bestEval.unplacedCount === 0 && attempt >= 10) {
-                    console.log(`[成功] 試行回数 ${attempt} 回目で完全な時間割が生成されました。スコア: ${bestEval.score}`);
-                    return bestSchedule;
+                // ★完全解（未配置ゼロ かつ 違反ゼロ）が出た時点で即終了
+                if (bestEval.unplacedCount === 0 && bestEval.violationCount === 0) {
+                    console.log(`[成功] 試行${attempt}回目で違反ゼロの時間割を生成しました。スコア: ${bestEval.score}`);
+                    resolve(bestSchedule);
+                    return;
                 }
-            }
 
-            if (bestEval.unplacedCount > 0) {
-                console.warn(`[一部未配置] ${maxAttempts}回試行しましたが、完全な配置はできませんでした。未配置スロット数: ${bestEval.unplacedCount}`);
-            } else {
-                console.log(`[成功] ${maxAttempts}回の試行で最適な時間割を生成しました。スコア: ${bestEval.score}`);
-            }
-            return bestSchedule;
+                // ★停滞検知：長期間ベスト更新がなければ無駄な試行を打ち切る
+                if (attempt - lastImprovedAttempt >= stallLimit) {
+                    finish('改善が停滞したため打ち切り');
+                    return;
+                }
+            } // while（チャンク終了）
+
+            if (typeof onProgress === 'function') onProgress(attempt, maxAttempts, bestEval);
+            if (attempt >= maxAttempts) { finish('最大試行回数に到達'); return; }
+            setTimeout(runChunk, 0); // UIに制御を返してから次のチャンクへ
+            } // runChunk
+
+            runChunk();
+            }); // Promise
         }
 
         function renderTable(schedule) {
-            // --- 違反検出 ---
-            // かぶり禁止違反：同じスロットでかぶり禁止教科が重なっているセル
-            let conflictSlots = {}; // { slot: Set(className) }
-            for (let slot = 0; slot < totalSlots; slot++) {
-                let subsAtSlot = [];
-                classesData.forEach(c => {
-                    let sub = schedule[c.name] ? schedule[c.name][slot] : null;
-                    if (sub && sub !== '／') subsAtSlot.push({ className: c.name, sub: sub });
-                });
-                for (let i = 0; i < subsAtSlot.length; i++) {
-                    for (let j = i + 1; j < subsAtSlot.length; j++) {
-                        let found = false;
-                        for (let c1 of subsAtSlot[i].sub) {
-                            for (let c2 of subsAtSlot[j].sub) {
-                                for (let group of conflictGroupsConfig) {
-                                    let entries = group.entries || (group.subjects ? group.subjects.map(s => ({subject: s, grades: group.grades || [1,2,3,4,5,6]})) : []);
-                                    let gradeI = classesData.find(c => c.name === subsAtSlot[i].className)?.grade;
-                                    let gradeJ = classesData.find(c => c.name === subsAtSlot[j].className)?.grade;
-                                    let match1 = entries.find(e => e.subject === c1 && (e.grades || [1,2,3,4,5,6]).includes(gradeI));
-                                    let match2 = entries.find(e => e.subject === c2 && (e.grades || [1,2,3,4,5,6]).includes(gradeJ));
-                                    if (match1 && match2) {
-                                        // 合同授業は除外
-                                        let isJoint = false;
-                                        if (gradeI === gradeJ) {
-                                            isJoint = jointClassesConfig.some(jc => jc.grade === gradeI && (c1 === jc.subject || c2 === jc.subject));
-                                        }
-                                        if (!isJoint) found = true;
-                                    }
-                                }
-                            }
-                        }
-                        if (found) {
-                            if (!conflictSlots[slot]) conflictSlots[slot] = new Set();
-                            conflictSlots[slot].add(subsAtSlot[i].className);
-                            conflictSlots[slot].add(subsAtSlot[j].className);
-                        }
-                    }
-                }
-            }
-
-            // 1日上限違反：各クラス×各曜日で教科が上限を超えているセル
-            // ただし連続授業設定されていて実際に隣接配置されている場合は違反としない
-            let dailyOverSlots = {}; // { "className_slot": charName }
-            let consecutiveSubjectsNow = Array.from(document.querySelectorAll('.consecutive-checkbox:checked')).map(cb => cb.value);
-            classesData.forEach(c => {
-                // buildMaxPerDayと同じロジック（generateSchedule内のローカル関数のため再実装）
-                let mxPerDay = {};
-                allSubjectsList.forEach(s => mxPerDay[s] = 1);
-
-                if (c.grade <= 2) {
-                    mxPerDay['国'] = 2;
-                    mxPerDay['生'] = 2;
-                } else if (c.grade <= 4) {
-                    mxPerDay['国'] = 2;
-                    mxPerDay['理'] = 2;
-                } else {
-                    mxPerDay['国'] = 1;
-                    mxPerDay['理'] = 2;
-                }
-
-                sameDayConfig.forEach(conf => {
-                    if (conf.grade === c.grade && mxPerDay[conf.subject] !== undefined) {
-                        if (!['国', '書', '算', '社', '音', '体', '英'].includes(conf.subject)) {
-                            mxPerDay[conf.subject] = Math.max(mxPerDay[conf.subject], 2);
-                        }
-                    }
-                });
-
-                let offset = 0;
-                for (let d = 0; d < daysConfig.length; d++) {
-                    let pCount = daysConfig[d].periods;
-                    let charCounts = {};
-                    let charSlots = {};
-                    for (let p = 0; p < pCount; p++) {
-                        let sub = schedule[c.name][offset + p];
-                        if (!sub || sub === '／') continue;
-                        let seen = new Set();
-                        for (let ch of sub) {
-                            if (seen.has(ch)) continue;
-                            seen.add(ch);
-                            charCounts[ch] = (charCounts[ch] || 0) + 1;
-                            if (!charSlots[ch]) charSlots[ch] = [];
-                            charSlots[ch].push(offset + p);
-                        }
-                    }
-                    for (let ch in charCounts) {
-                        let limit = mxPerDay[ch] || 1;
-                        if (charCounts[ch] > limit) {
-                            // 連続授業チェック：この教科が連続設定されていて、
-                            // 実際に隣接スロットに配置されている場合は違反としない
-                            if (consecutiveSubjectsNow.includes(ch) && charCounts[ch] === 2) {
-                                let slots = charSlots[ch];
-                                let isAdjacent = false;
-                                for (let si = 0; si < slots.length - 1; si++) {
-                                    if (slots[si + 1] - slots[si] === 1) {
-                                        // 給食またぎ（4→5時間目）でないことも確認
-                                        let pInDay = slots[si] - offset;
-                                        if (pInDay !== 3) { // p=3は4時間目→5時間目
-                                            isAdjacent = true;
-                                            break;
-                                        }
-                                    }
-                                }
-                                if (isAdjacent) continue; // 正しい連続授業なので警告しない
-                            }
-                            for (let slot of charSlots[ch]) {
-                                dailyOverSlots[c.name + '_' + slot] = ch;
-                            }
-                        }
-                    }
-                    offset += pCount;
-                }
-            });
+            // --- 違反検出（生成エンジン・修復フェーズと完全に同一の共通関数を使用） ---
+            let { conflictSlots, dailyOverSlots } = detectViolations(schedule);
 
             let html = '<table><thead><tr><th rowspan="2" class="class-col">学年/組</th>';
             
@@ -3235,13 +3324,20 @@
             tableWrapper.classList.remove('show');
             copyBtn.style.display = 'none'; 
             downloadCsvBtn.style.display = 'none';
+            loading.innerHTML = '<span class="spinner"></span>最適な配置を計算中...';
             loading.style.display = 'block';
             setTimeout(() => loading.style.opacity = '1', 10);
             generateBtn.disabled = true;
             generateBtn.style.opacity = '0.7';
 
+            // 進捗表示：試行回数と現時点ベストの違反数をリアルタイム更新
+            const showProgress = (attempt, maxAttempts, ev) => {
+                let violText = (ev.violationCount === Infinity) ? '計算中' : `違反 ${ev.violationCount}件`;
+                loading.innerHTML = `<span class="spinner"></span>AIが思考中… 試行 ${attempt}/${maxAttempts}回（現在のベスト：${violText}）`;
+            };
+
             setTimeout(() => {
-                const newSchedule = generateSchedule();
+                generateSchedule(showProgress).then(newSchedule => {
 
                 if (!newSchedule) {
                     loading.style.display = 'none';
@@ -3274,6 +3370,7 @@
                     generateBtn.disabled = false;
                     generateBtn.style.opacity = '1';
                 }, 300);
+                }); // .then
             }, 100); 
         });
 
